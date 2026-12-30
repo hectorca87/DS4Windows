@@ -124,12 +124,19 @@ namespace DS4Windows
         {
             isOpen = false;
 
-            SafeFileHandle wh = Interlocked.Exchange(ref safeWriteHandle, null);
-            if (wh != null)
+            // Cancel outside writeLock so any in-flight WriteFile/GetOverlappedResultEx wakes immediately.
+            SafeFileHandle whPending = safeWriteHandle;
+            if (whPending != null && !whPending.IsInvalid && !whPending.IsClosed)
             {
-                if (!wh.IsClosed)
+                try { PInvoke.CancelIoEx(new HANDLE(whPending.DangerousGetHandle()), null); } catch { }
+            }
+
+            SafeFileHandle wh;
+            lock (writeLock)
+            {
+                wh = Interlocked.Exchange(ref safeWriteHandle, null);
+                if (wh != null && !wh.IsClosed)
                 {
-                    try { PInvoke.CancelIoEx(new HANDLE(wh.DangerousGetHandle()), null); } catch { }
                     wh.Dispose();
                 }
             }
@@ -152,7 +159,10 @@ namespace DS4Windows
             CancelIO();
             CloseDevice();
             readWaitEvent.Dispose();
-            writeWaitEvent.Dispose();
+            lock (writeLock)
+            {
+                writeWaitEvent.Dispose();
+            }
         }
 
         public unsafe void CancelIO()

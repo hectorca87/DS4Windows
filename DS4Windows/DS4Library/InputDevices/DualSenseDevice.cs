@@ -595,6 +595,8 @@ namespace DS4Windows.InputDevices
 
                                     AppLogger.LogToGui(DS4WinWPF.Translations.Strings.CRC32Fail, true);
                                     readWaitEv.Reset();
+                                    pipelinedReader?.Dispose();
+                                    pipelinedReader = null;
                                     StopOutputUpdate();
                                     isDisconnecting = true;
                                     RunRemoval();
@@ -640,6 +642,8 @@ namespace DS4Windows.InputDevices
 
                                 exitInputThread = true;
                                 readWaitEv.Reset();
+                                pipelinedReader?.Dispose();
+                                pipelinedReader = null;
                                 StopOutputUpdate();
                                 isDisconnecting = true;
                                 RunRemoval();
@@ -662,6 +666,8 @@ namespace DS4Windows.InputDevices
 
                             exitInputThread = true;
                             readWaitEv.Reset();
+                            pipelinedReader?.Dispose();
+                            pipelinedReader = null;
                             StopOutputUpdate();
                             isDisconnecting = true;
                             RunRemoval();
@@ -688,6 +694,8 @@ namespace DS4Windows.InputDevices
 
                             exitInputThread = true;
                             readWaitEv.Reset();
+                            pipelinedReader?.Dispose();
+                            pipelinedReader = null;
                             StopOutputUpdate();
                             isDisconnecting = true;
                             RunRemoval();
