@@ -1151,8 +1151,10 @@ namespace DS4Windows
 
                 if (lsDeadzone > 0 || interpret)
                 {
-                    double lsSquared = Math.Pow(cState.LX - 128f, 2) + Math.Pow(cState.LY - 128f, 2);
-                    double lsDeadzoneSquared = Math.Pow(lsDeadzone, 2);
+                    double lsDx = cState.LX - 128.0;
+                    double lsDy = cState.LY - 128.0;
+                    double lsSquared = (lsDx * lsDx) + (lsDy * lsDy);
+                    double lsDeadzoneSquared = (double)lsDeadzone * lsDeadzone;
                     if (lsDeadzone > 0 && lsSquared <= lsDeadzoneSquared)
                     {
                         dState.LX = 128;
@@ -1161,6 +1163,9 @@ namespace DS4Windows
                     else if ((lsDeadzone > 0 && lsSquared > lsDeadzoneSquared) || interpret)
                     {
                         double r = Math.Atan2(-(dState.LY - 128.0), (dState.LX - 128.0));
+                        (double sinR, double cosR) = Math.SinCos(r);
+                        double absCosR = Math.Abs(cosR);
+                        double absSinR = Math.Abs(sinR);
                         double maxXValue = dState.LX >= 128.0 ? 127.0 : -128;
                         double maxYValue = dState.LY >= 128.0 ? 127.0 : -128;
                         double ratio = lsMaxZone / 100.0;
@@ -1178,8 +1183,8 @@ namespace DS4Windows
                         double tempOutputX = 0.0, tempOutputY = 0.0;
                         if (lsDeadzone > 0)
                         {
-                            tempLsXDead = Math.Abs(Math.Cos(r)) * (lsDeadzone / 127.0) * maxXValue;
-                            tempLsYDead = Math.Abs(Math.Sin(r)) * (lsDeadzone / 127.0) * maxYValue;
+                            tempLsXDead = absCosR * (lsDeadzone / 127.0) * maxXValue;
+                            tempLsYDead = absSinR * (lsDeadzone / 127.0) * maxYValue;
 
                             if (lsSquared > lsDeadzoneSquared)
                             {
@@ -1204,11 +1209,11 @@ namespace DS4Windows
 
                         if (lsMaxOutput != 100.0 || lsMod.maxOutputForce)
                         {
-                            double maxOutXRatio = Math.Abs(Math.Cos(r)) * maxOutRatio;
+                            double maxOutXRatio = absCosR * maxOutRatio;
                             // Expand output a bit
                             maxOutXRatio = Math.Min(maxOutXRatio / 0.99, 1.0);
 
-                            double maxOutYRatio = Math.Abs(Math.Sin(r)) * maxOutRatio;
+                            double maxOutYRatio = absSinR * maxOutRatio;
                             // Expand output a bit
                             maxOutYRatio = Math.Min(maxOutYRatio / 0.99, 1.0);
 
@@ -1219,8 +1224,8 @@ namespace DS4Windows
                         double tempLsXAntiDeadPercent = 0.0, tempLsYAntiDeadPercent = 0.0;
                         if (lsAntiDead > 0)
                         {
-                            tempLsXAntiDeadPercent = (lsAntiDead * 0.01) * Math.Abs(Math.Cos(r));
-                            tempLsYAntiDeadPercent = (lsAntiDead * 0.01) * Math.Abs(Math.Sin(r));
+                            tempLsXAntiDeadPercent = (lsAntiDead * 0.01) * absCosR;
+                            tempLsYAntiDeadPercent = (lsAntiDead * 0.01) * absSinR;
                         }
 
                         if (tempOutputX > 0.0)
@@ -1249,16 +1254,15 @@ namespace DS4Windows
                 {
                     int adjustX = dState.LX - 128;
                     int adjustY = dState.LY - 128;
-                    double r = Math.Atan2(-adjustY, adjustX);
-                    //double r = Math.Atan2(-(dState.RY - 128.0), (dState.RX - 128.0));
-                    //double maxXValue = dState.RX >= 128.0 ? 127.0 : -128;
-                    //double maxYValue = dState.RY >= 128.0 ? 127.0 : -128;
                     double hyp = Math.Sqrt((adjustX * adjustX) + (adjustY * adjustY));
 
                     if (hyp != 0.0)
                     {
-                        int tempX = (int)(Math.Abs(Math.Cos(r)) * (dState.LX >= 128 ? 127 : 128));
-                        int tempY = (int)(Math.Abs(Math.Sin(r)) * (dState.LY >= 128 ? 127 : 128));
+                        double invHyp = 1.0 / hyp;
+                        double absCos = Math.Abs(adjustX) * invHyp;
+                        double absSin = Math.Abs(adjustY) * invHyp;
+                        int tempX = (int)(absCos * (dState.LX >= 128 ? 127 : 128));
+                        int tempY = (int)(absSin * (dState.LY >= 128 ? 127 : 128));
                         double maxValue = Math.Sqrt((tempX * tempX) + (tempY * tempY));
                         double ratio = hyp / maxValue;
                         if (ratio > 1.0) ratio = 1.0;
@@ -1384,8 +1388,10 @@ namespace DS4Windows
 
                 if (rsDeadzone > 0 || interpret)
                 {
-                    double rsSquared = Math.Pow(cState.RX - 128.0, 2) + Math.Pow(cState.RY - 128.0, 2);
-                    double rsDeadzoneSquared = Math.Pow(rsDeadzone, 2);
+                    double rsDx = cState.RX - 128.0;
+                    double rsDy = cState.RY - 128.0;
+                    double rsSquared = (rsDx * rsDx) + (rsDy * rsDy);
+                    double rsDeadzoneSquared = (double)rsDeadzone * rsDeadzone;
                     if (rsDeadzone > 0 && rsSquared <= rsDeadzoneSquared)
                     {
                         dState.RX = 128;
@@ -1394,6 +1400,9 @@ namespace DS4Windows
                     else if ((rsDeadzone > 0 && rsSquared > rsDeadzoneSquared) || interpret)
                     {
                         double r = Math.Atan2(-(dState.RY - 128.0), (dState.RX - 128.0));
+                        (double sinR, double cosR) = Math.SinCos(r);
+                        double absCosR = Math.Abs(cosR);
+                        double absSinR = Math.Abs(sinR);
                         double maxXValue = dState.RX >= 128.0 ? 127 : -128;
                         double maxYValue = dState.RY >= 128.0 ? 127 : -128;
                         double ratio = rsMaxZone / 100.0;
@@ -1411,8 +1420,8 @@ namespace DS4Windows
                         double tempOutputX = 0.0, tempOutputY = 0.0;
                         if (rsDeadzone > 0)
                         {
-                            tempRsXDead = Math.Abs(Math.Cos(r)) * (rsDeadzone / 127.0) * maxXValue;
-                            tempRsYDead = Math.Abs(Math.Sin(r)) * (rsDeadzone / 127.0) * maxYValue;
+                            tempRsXDead = absCosR * (rsDeadzone / 127.0) * maxXValue;
+                            tempRsYDead = absSinR * (rsDeadzone / 127.0) * maxYValue;
 
                             if (rsSquared > rsDeadzoneSquared)
                             {
@@ -1439,11 +1448,11 @@ namespace DS4Windows
 
                         if (rsMaxOutput != 100.0 || rsMod.maxOutputForce)
                         {
-                            double maxOutXRatio = Math.Abs(Math.Cos(r)) * maxOutRatio;
+                            double maxOutXRatio = absCosR * maxOutRatio;
                             // Expand output a bit
                             maxOutXRatio = Math.Min(maxOutXRatio / 0.99, 1.0);
 
-                            double maxOutYRatio = Math.Abs(Math.Sin(r)) * maxOutRatio;
+                            double maxOutYRatio = absSinR * maxOutRatio;
                             // Expand output a bit
                             maxOutYRatio = Math.Min(maxOutYRatio / 0.99, 1.0);
 
@@ -1454,8 +1463,8 @@ namespace DS4Windows
                         double tempRsXAntiDeadPercent = 0.0, tempRsYAntiDeadPercent = 0.0;
                         if (rsAntiDead > 0)
                         {
-                            tempRsXAntiDeadPercent = (rsAntiDead * 0.01) * Math.Abs(Math.Cos(r));
-                            tempRsYAntiDeadPercent = (rsAntiDead * 0.01) * Math.Abs(Math.Sin(r));
+                            tempRsXAntiDeadPercent = (rsAntiDead * 0.01) * absCosR;
+                            tempRsYAntiDeadPercent = (rsAntiDead * 0.01) * absSinR;
                         }
 
                         if (tempOutputX > 0.0)
@@ -1484,16 +1493,15 @@ namespace DS4Windows
                 {
                     int adjustX = dState.RX - 128;
                     int adjustY = dState.RY - 128;
-                    double r = Math.Atan2(-adjustY, adjustX);
-                    //double r = Math.Atan2(-(dState.RY - 128.0), (dState.RX - 128.0));
-                    //double maxXValue = dState.RX >= 128.0 ? 127.0 : -128;
-                    //double maxYValue = dState.RY >= 128.0 ? 127.0 : -128;
                     double hyp = Math.Sqrt((adjustX * adjustX) + (adjustY * adjustY));
 
                     if (hyp != 0.0)
                     {
-                        int tempX = (int)(Math.Abs(Math.Cos(r)) * (dState.RX >= 128 ? 127 : 128));
-                        int tempY = (int)(Math.Abs(Math.Sin(r)) * (dState.RY >= 128 ? 127 : 128));
+                        double invHyp = 1.0 / hyp;
+                        double absCos = Math.Abs(adjustX) * invHyp;
+                        double absSin = Math.Abs(adjustY) * invHyp;
+                        int tempX = (int)(absCos * (dState.RX >= 128 ? 127 : 128));
+                        int tempY = (int)(absSin * (dState.RY >= 128 ? 127 : 128));
                         double maxValue = Math.Sqrt((tempX * tempX) + (tempY * tempY));
                         double ratio = hyp / maxValue;
                         if (ratio > 1.0) ratio = 1.0;

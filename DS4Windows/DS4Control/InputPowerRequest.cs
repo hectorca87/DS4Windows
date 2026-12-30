@@ -25,6 +25,7 @@ namespace DS4Windows
         private long lastActivityMs = -1;
         private long nextAcquireAttemptMs;
         private IDisposable currentLease;
+        private bool leaseHeld;
 
         internal InputPowerRequest(Func<IDisposable> acquire = null)
         {
@@ -69,6 +70,11 @@ namespace DS4Windows
                 last = prev;
             }
 
+            if (Volatile.Read(ref leaseHeld))
+            {
+                return;
+            }
+
             Update(nowMs);
         }
 
@@ -97,6 +103,8 @@ namespace DS4Windows
                         {
                             currentLease = null;
                         }
+
+                        Volatile.Write(ref leaseHeld, currentLease != null);
                     }
                 }
                 else
@@ -110,6 +118,7 @@ namespace DS4Windows
         {
             currentLease?.Dispose();
             currentLease = null;
+            Volatile.Write(ref leaseHeld, false);
         }
 
         public void Dispose() => Stop();

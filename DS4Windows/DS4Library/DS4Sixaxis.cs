@@ -27,9 +27,15 @@ namespace DS4Windows
 
     public class SixAxisEventArgs : EventArgs
     {
-        public readonly SixAxis sixAxis;
-        public readonly DateTime timeStamp;
+        public SixAxis sixAxis;
+        public DateTime timeStamp;
         public SixAxisEventArgs(DateTime utcTimestamp, SixAxis sa)
+        {
+            sixAxis = sa;
+            timeStamp = utcTimestamp;
+        }
+
+        internal void Populate(DateTime utcTimestamp, SixAxis sa)
         {
             sixAxis = sa;
             timeStamp = utcTimestamp;
@@ -132,6 +138,7 @@ namespace DS4Windows
         public int bias;
         public int sensNumer;
         public int sensDenom;
+        public float sensScale;
         public const int GyroPitchIdx = 0, GyroYawIdx = 1, GyroRollIdx = 2,
         AccelXIdx = 3, AccelYIdx = 4, AccelZIdx = 5;
     }
@@ -187,6 +194,7 @@ namespace DS4Windows
         //public event EventHandler<SixAxisEventArgs> SixAccelMoved = null;
         public event SixAxisHandler<SixAxisEventArgs> SixAccelMoved = null;
         private SixAxis sPrev = null, now = null;
+        private readonly SixAxisEventArgs reusableArgs;
         private CalibData[] calibrationData = new CalibData[6] { new CalibData(), new CalibData(),
             new CalibData(), new CalibData(), new CalibData(), new CalibData()
         };
@@ -216,45 +224,56 @@ namespace DS4Windows
                 public ulong TimeStamp;
             }
 
-            private Queue<AccelXZ> _cachedQueue = new();
+            private readonly AccelXZ[] _samples = new AccelXZ[SAMPLE_WINDOW];
+            private int _head;
+            private int _count;
 
             public void PushSample(int accelX, int accelY, int accelZ, ulong timeStamp)
             {
-                if (_cachedQueue.Count >= SAMPLE_WINDOW)
+                int writeIdx;
+                if (_count >= SAMPLE_WINDOW)
                 {
-                    var entry = _cachedQueue.Dequeue();
-                    entry.X = accelX;
-                    entry.Y = accelY;
-                    entry.Z = accelZ;
-                    entry.TimeStamp = timeStamp;
-                    _cachedQueue.Enqueue(entry);
+                    writeIdx = _head;
+                    _head = (_head + 1) % SAMPLE_WINDOW;
                 }
                 else
                 {
-                    _cachedQueue.Enqueue(new AccelXZ { X = accelX, Y = accelY, Z = accelZ, TimeStamp = timeStamp });
+                    writeIdx = (_head + _count) % SAMPLE_WINDOW;
+                    _count++;
                 }
+
+                _samples[writeIdx] = new AccelXZ
+                {
+                    X = accelX,
+                    Y = accelY,
+                    Z = accelZ,
+                    TimeStamp = timeStamp
+                };
             }
 
             public void GetPitchRoll(ref int pitch, ref int roll)
             {
-                if (_cachedQueue.Count < SAMPLE_WINDOW)
+                if (_count < SAMPLE_WINDOW)
                 {
                     return;
                 }
 
-                var cachedArray = _cachedQueue.ToArray();
-                var timediff = (int)(cachedArray[SAMPLE_WINDOW - 1].TimeStamp - cachedArray[0].TimeStamp) * (SAMPLE_WINDOW - AVARAGE_WINDOW) / SAMPLE_WINDOW;
+                int oldestIdx = _head;
+                int newestIdx = (_head + SAMPLE_WINDOW - 1) % SAMPLE_WINDOW;
+                var timediff = (int)(_samples[newestIdx].TimeStamp - _samples[oldestIdx].TimeStamp) * (SAMPLE_WINDOW - AVARAGE_WINDOW) / SAMPLE_WINDOW;
                 if (timediff > 0)
                 {
                     int avrageX1 = 0, avrageX2 = 0, avrageY1 = 0, avrageY2 = 0, avrageZ1 = 0, avrageZ2 = 0;
                     for (var i = 0; i < AVARAGE_WINDOW; i++)
                     {
-                        avrageX1 += cachedArray[i].X;
-                        avrageX2 += cachedArray[SAMPLE_WINDOW - AVARAGE_WINDOW + i].X;
-                        avrageY1 += cachedArray[i].Y;
-                        avrageY2 += cachedArray[SAMPLE_WINDOW - AVARAGE_WINDOW + i].Y;
-                        avrageZ1 += cachedArray[i].Z;
-                        avrageZ2 += cachedArray[SAMPLE_WINDOW - AVARAGE_WINDOW + i].Z;
+                        ref AccelXZ first = ref _samples[(_head + i) % SAMPLE_WINDOW];
+                        ref AccelXZ last = ref _samples[(_head + SAMPLE_WINDOW - AVARAGE_WINDOW + i) % SAMPLE_WINDOW];
+                        avrageX1 += first.X;
+                        avrageX2 += last.X;
+                        avrageY1 += first.Y;
+                        avrageY2 += last.Y;
+                        avrageZ1 += first.Z;
+                        avrageZ2 += last.Z;
                     }
 
                     avrageX1 /= AVARAGE_WINDOW;
@@ -287,6 +306,7 @@ namespace DS4Windows
         {
             sPrev = new SixAxis(0, 0, 0, 0, 0, 0, 0.0);
             now = new SixAxis(0, 0, 0, 0, 0, 0, 0.0);
+            reusableArgs = new SixAxisEventArgs(DateTime.MinValue, now);
             StartContinuousCalibration();
         }
 
@@ -356,11 +376,21 @@ namespace DS4Windows
             calibrationData[5].sensNumer = 2 * SixAxis.ACC_RES_PER_G;
             calibrationData[5].sensDenom = accelRange;
 
-            // Check that denom will not be zero.
+            // Check that no denominator is zero before precomputing reciprocal scales.
             calibrationDone = calibrationData[0].sensDenom != 0 &&
                 calibrationData[1].sensDenom != 0 &&
                 calibrationData[2].sensDenom != 0 &&
-                accelRange != 0;
+                calibrationData[3].sensDenom != 0 &&
+                calibrationData[4].sensDenom != 0 &&
+                calibrationData[5].sensDenom != 0;
+
+            if (calibrationDone)
+            {
+                for (int i = 0; i < calibrationData.Length; i++)
+                {
+                    calibrationData[i].sensScale = calibrationData[i].sensNumer / (float)calibrationData[i].sensDenom;
+                }
+            }
         }
 
         private void applyCalibs(ref int yaw, ref int pitch, ref int roll,
@@ -368,27 +398,27 @@ namespace DS4Windows
         {
             CalibData current = calibrationData[0];
             temInt = pitch - current.bias;
-            pitch = temInt = (int)(temInt * (current.sensNumer / (float)current.sensDenom));
+            pitch = temInt = (int)(temInt * current.sensScale);
 
             current = calibrationData[1];
             temInt = yaw - current.bias;
-            yaw = temInt = (int)(temInt * (current.sensNumer / (float)current.sensDenom));
+            yaw = temInt = (int)(temInt * current.sensScale);
 
             current = calibrationData[2];
             temInt = roll - current.bias;
-            roll = temInt = (int)(temInt * (current.sensNumer / (float)current.sensDenom));
+            roll = temInt = (int)(temInt * current.sensScale);
 
             current = calibrationData[3];
             temInt = accelX - current.bias;
-            accelX = temInt = (int)(temInt * (current.sensNumer / (float)current.sensDenom));
+            accelX = temInt = (int)(temInt * current.sensScale);
 
             current = calibrationData[4];
             temInt = accelY - current.bias;
-            accelY = temInt = (int)(temInt * (current.sensNumer / (float)current.sensDenom));
+            accelY = temInt = (int)(temInt * current.sensScale);
 
             current = calibrationData[5];
             temInt = accelZ - current.bias;
-            accelZ = temInt = (int)(temInt * (current.sensNumer / (float)current.sensDenom));
+            accelZ = temInt = (int)(temInt * current.sensScale);
         }
 
         public unsafe void handleSixaxis(byte* gyro, byte* accel, DS4State state,
@@ -417,7 +447,6 @@ namespace DS4Windows
                 currentPitch -= gyro_offset_y;
                 currentRoll -= gyro_offset_z;
 
-                SixAxisEventArgs args = null;
                 if (AccelX != 0 || AccelY != 0 || AccelZ != 0)
                 {
                     if (SixAccelMoved != null)
@@ -426,9 +455,9 @@ namespace DS4Windows
                         now.populate(currentYaw, currentPitch, currentRoll,
                             AccelX, AccelY, AccelZ, elapsedDelta, sPrev);
 
-                        args = new SixAxisEventArgs(state.ReportTimeStamp, now);
+                        reusableArgs.Populate(state.ReportTimeStamp, now);
                         state.Motion = now;
-                        SixAccelMoved(this, args);
+                        SixAccelMoved(this, reusableArgs);
                     }
                 }
             }
@@ -473,7 +502,6 @@ namespace DS4Windows
                 currentPitch -= gyro_offset_y;
                 currentRoll -= gyro_offset_z;
 
-                SixAxisEventArgs args = null;
                 if (AccelX != 0 || AccelY != 0 || AccelZ != 0)
                 {
                     if (SixAccelMoved != null)
@@ -482,9 +510,9 @@ namespace DS4Windows
                         now.populate(currentYaw, currentPitch, currentRoll,
                             AccelX, AccelY, AccelZ, elapsedDelta, sPrev);
 
-                        args = new SixAxisEventArgs(state.ReportTimeStamp, now);
+                        reusableArgs.Populate(state.ReportTimeStamp, now);
                         state.Motion = now;
-                        SixAccelMoved(this, args);
+                        SixAccelMoved(this, reusableArgs);
                     }
                 }
             }
@@ -533,6 +561,7 @@ namespace DS4Windows
                 calibrationData[0].sensDenom > 0 && calibrationData[2].sensDenom > 0)
             {
                 calibrationData[1].sensDenom *= -1;
+                calibrationData[1].sensScale = calibrationData[1].sensNumer / (float)calibrationData[1].sensDenom;
                 result = true; // Fixed inverted axis
             }
             return result;

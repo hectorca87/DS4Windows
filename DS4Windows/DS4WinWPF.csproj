@@ -16,9 +16,9 @@
 		<EnableNETAnalyzers>false</EnableNETAnalyzers>
 		<ServerGarbageCollection>false</ServerGarbageCollection>
 		<ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
-		<AssemblyVersion>3.10.0</AssemblyVersion>
-		<FileVersion>3.10.0</FileVersion>
-		<Version>3.10.0</Version>
+		<AssemblyVersion>3.10.1</AssemblyVersion>
+		<FileVersion>3.10.1</FileVersion>
+		<Version>3.10.1</Version>
 		<Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
 		<Platform Condition=" '$(Platform)' == '' ">x64</Platform>
 		<Copyright>Copyright © Scarlet.Crush Productions 2012, 2013; InhexSTER, HecticSeptic, electrobrains 2013, 2014; Jays2Kings 2013, 2014, 2015, 2016; Ryochan7 2017-2023, schmaldeo 2024</Copyright>

@@ -136,28 +136,25 @@ namespace DS4Windows
 
     internal static class DS4OutDeviceExtras
     {
-        public static void CopyBytes(ref DS4_REPORT_EX outReport, byte[] outBuffer)
+        public static unsafe void CopyBytes(ref DS4_REPORT_EX outReport, byte[] outBuffer)
         {
-            GCHandle h = GCHandle.Alloc(outReport, GCHandleType.Pinned);
-            Marshal.Copy(h.AddrOfPinnedObject(), outBuffer, 0, 63);
-            h.Free();
+            if (outBuffer == null || outBuffer.Length < 63)
+            {
+                throw new ArgumentException("Output buffer must be at least 63 bytes.", nameof(outBuffer));
+            }
+
+            fixed (DS4_REPORT_EX* src = &outReport)
+            fixed (byte* dst = outBuffer)
+            {
+                Buffer.MemoryCopy(src, dst, outBuffer.Length, 63);
+            }
         }
 
         // Mainly adding this as an example how to convert from a byte array
         // to a struct. Probably will not use
         public static DS4OutputBufferData ConvertOutputBufferArrayToStruct(byte[] rawOutputBuffer)
         {
-            GCHandle pData = GCHandle.Alloc(rawOutputBuffer, GCHandleType.Pinned);
-            DS4OutputBufferData outputBufferData =
-                Marshal.PtrToStructure<DS4OutputBufferData>(pData.AddrOfPinnedObject());
-            pData.Free();
-            return outputBufferData;
-
-            //int size = Marshal.SizeOf<DS4OutputBufferData>();
-            //IntPtr ptr = Marshal.AllocHGlobal(size);
-            //Marshal.Copy(rawOutputBuffer, 0, ptr, size);
-            //Marshal.PtrToStructure<DS4OutputBufferData>(ptr, outputBufferData);
-            //Marshal.FreeHGlobal(ptr);
+            return MemoryMarshal.Read<DS4OutputBufferData>(rawOutputBuffer);
         }
     }
 }

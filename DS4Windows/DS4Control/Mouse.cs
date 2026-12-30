@@ -221,6 +221,116 @@ namespace DS4Windows
         int previousTouchDX = 0;
         int previousTouchDY = 0;
 
+        internal struct TriggerListCache
+        {
+            public string Raw;
+            public int[] Ids;
+            public bool HasInvalidToken;
+            public bool IsEmpty;
+        }
+
+        private TriggerListCache gyroControlsTriggerCache;
+        private TriggerListCache gyroMouseTriggerCache;
+        private TriggerListCache gyroMouseStickTriggerCache;
+        private TriggerListCache gyroSwipeTriggerCache;
+
+        internal static TriggerListCache ParseTriggerList(string raw)
+        {
+            if (string.IsNullOrEmpty(raw))
+            {
+                return new TriggerListCache
+                {
+                    Raw = raw,
+                    Ids = Array.Empty<int>(),
+                    HasInvalidToken = false,
+                    IsEmpty = true,
+                };
+            }
+
+            // Preserve original Split(',')[0] emptiness check: e.g. ",1" has empty first token.
+            if (raw[0] == ',')
+            {
+                return new TriggerListCache
+                {
+                    Raw = raw,
+                    Ids = Array.Empty<int>(),
+                    HasInvalidToken = false,
+                    IsEmpty = true,
+                };
+            }
+
+            string[] tokens = raw.Split(',');
+            var ids = new int[tokens.Length];
+            int validCount = 0;
+            bool hasInvalid = false;
+
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                if (int.TryParse(tokens[i], out int parsed))
+                {
+                    ids[validCount++] = parsed;
+                }
+                else
+                {
+                    hasInvalid = true;
+                }
+            }
+
+            if (validCount != ids.Length)
+            {
+                Array.Resize(ref ids, validCount);
+            }
+
+            return new TriggerListCache
+            {
+                Raw = raw,
+                Ids = ids,
+                HasInvalidToken = hasInvalid,
+                IsEmpty = false,
+            };
+        }
+
+        private bool EvaluateTriggerList(ref TriggerListCache cache, string raw, bool andCond)
+        {
+            if (!string.Equals(cache.Raw, raw, StringComparison.Ordinal))
+            {
+                cache = ParseTriggerList(raw);
+            }
+
+            if (cache.IsEmpty)
+            {
+                return andCond;
+            }
+
+            if (andCond)
+            {
+                if (cache.HasInvalidToken)
+                {
+                    return false;
+                }
+
+                for (int i = 0; i < cache.Ids.Length; i++)
+                {
+                    if (!getDS4ControlsByName(cache.Ids[i]))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            for (int i = 0; i < cache.Ids.Length; i++)
+            {
+                if (getDS4ControlsByName(cache.Ids[i]))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         public virtual void sixaxisMoved(DS4SixAxis sender, SixAxisEventArgs arg)
         {
             GyroOutMode outMode = Global.GetGyroOutMode(deviceNum);
@@ -277,28 +387,7 @@ namespace DS4Windows
                 GyroDirectionalSwipeInfo swipeMapInfo = Global.GetGyroSwipeInfo(deviceNum);
 
                 useReverseRatchet = swipeMapInfo.triggerTurns;
-                int i = 0;
-                string[] ss = swipeMapInfo.triggers.Split(',');
-                bool andCond = swipeMapInfo.triggerCond;
-                triggeractivated = andCond ? true : false;
-                if (!string.IsNullOrEmpty(ss[0]))
-                {
-                    string s = string.Empty;
-                    for (int index = 0, arlen = ss.Length; index < arlen; index++)
-                    {
-                        s = ss[index];
-                        if (andCond && !(int.TryParse(s, out i) && getDS4ControlsByName(i)))
-                        {
-                            triggeractivated = false;
-                            break;
-                        }
-                        else if (!andCond && int.TryParse(s, out i) && getDS4ControlsByName(i))
-                        {
-                            triggeractivated = true;
-                            break;
-                        }
-                    }
-                }
+                triggeractivated = EvaluateTriggerList(ref gyroSwipeTriggerCache, swipeMapInfo.triggers, swipeMapInfo.triggerCond);
 
                 gyroSwipe.previousSwipeLeft = gyroSwipe.swipeLeft;
                 gyroSwipe.previousSwipeRight = gyroSwipe.swipeRight;
@@ -323,45 +412,24 @@ namespace DS4Windows
 
         public bool IsGyroTriggerActive(GyroOutMode mode)
         {
-            string[] ss = [];
-            var andCond = false;
             useReverseRatchet = Global.getGyroTriggerTurns(deviceNum);
             if (mode == GyroOutMode.Controls)
             {
                 GyroControlsInfo controlsMapInfo = Global.GetGyroControlsInfo(deviceNum);
-                ss = controlsMapInfo.triggers.Split(',');
-                andCond = controlsMapInfo.triggerCond;
+                triggeractivated = EvaluateTriggerList(ref gyroControlsTriggerCache, controlsMapInfo.triggers, controlsMapInfo.triggerCond);
             }
             else if (mode == GyroOutMode.Mouse)
             {
-                ss = Global.getSATriggers(deviceNum).Split(',');
-                andCond = Global.getSATriggerCond(deviceNum);
+                triggeractivated = EvaluateTriggerList(ref gyroMouseTriggerCache, Global.getSATriggers(deviceNum), Global.getSATriggerCond(deviceNum));
             }
             else if (mode == GyroOutMode.MouseJoystick)
             {
                 useReverseRatchet = Global.GetGyroMouseStickTriggerTurns(deviceNum);
-                ss = Global.GetSAMouseStickTriggers(deviceNum).Split(',');
-                andCond = Global.GetSAMouseStickTriggerCond(deviceNum);
+                triggeractivated = EvaluateTriggerList(ref gyroMouseStickTriggerCache, Global.GetSAMouseStickTriggers(deviceNum), Global.GetSAMouseStickTriggerCond(deviceNum));
             }
-            var i = 0;
-            triggeractivated = andCond;
-            if (!string.IsNullOrEmpty(ss[0]))
+            else
             {
-                var str = string.Empty;
-                for (int index = 0, arlen = ss.Length; index < arlen; index++)
-                {
-                    str = ss[index];
-                    if (andCond && !(int.TryParse(str, out i) && getDS4ControlsByName(i)))
-                    {
-                        triggeractivated = false;
-                        break;
-                    }
-                    else if (!andCond && int.TryParse(str, out i) && getDS4ControlsByName(i))
-                    {
-                        triggeractivated = true;
-                        break;
-                    }
-                }
+                triggeractivated = false;
             }
             if (toggleGyroControls)
             {

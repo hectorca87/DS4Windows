@@ -1027,7 +1027,9 @@ namespace DS4Windows
             {
                 Debouncer = SetupDebouncer();
                 firstActive = DateTime.UtcNow;
-                NativeMethods.HidD_SetNumInputBuffers(hDevice.SafeReadHandle.DangerousGetHandle(), 3);
+                int numInputBuffers = conType == ConnectionType.BT ? 32 : 16;
+                NativeMethods.HidD_SetNumInputBuffers(hDevice.SafeReadHandle.DangerousGetHandle(), numInputBuffers);
+                using IDisposable mmcssScope = ProcessRealtimeOptimizer.EnterGamesMmcssScope();
                 Queue<long> latencyQueue = new Queue<long>(21); // Set capacity at max + 1 to avoid any resizing
                 int tempLatencyCount = 0;
                 long oldtime = 0;

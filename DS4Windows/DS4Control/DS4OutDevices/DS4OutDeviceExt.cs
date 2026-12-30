@@ -239,7 +239,7 @@ namespace DS4Windows
             CancellationToken ct = tokenSource.Token;
 
             // Add extra delay. Attempt to wait for ViGEmBus to be ready
-            Thread.Sleep(1000);
+            Thread.Sleep(150);
 
             bool working = true;
             awaitThreadLoopRunning = true;
@@ -251,9 +251,10 @@ namespace DS4Windows
                     bool reportGrab = false;
                     try
                     {
-                        reportData = cont.AwaitRawOutputReport(100, out bool timedOut).ToArray();
-                        if (!timedOut)
+                        var rawReport = cont.AwaitRawOutputReport(100, out bool timedOut);
+                        if (!timedOut && rawReport != null)
                         {
+                            reportData = rawReport.ToArray();
                             reportGrab = true;
                         }
                     }

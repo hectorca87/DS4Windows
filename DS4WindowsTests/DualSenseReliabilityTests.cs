@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Threading;
 using DS4Windows;
 using DS4Windows.InputDevices;
+using DS4WinWPF.DS4Control;
 
 namespace DS4WindowsTests
 {
@@ -227,6 +228,184 @@ namespace DS4WindowsTests
             CollectionAssert.AreEqual(new byte[] { 1, 4, 9 }, seen);
             Assert.AreEqual(2, writer.SubmittedCount);
             Assert.AreEqual(1, writer.FailedOrTimedOutCount);
+        }
+
+        [TestMethod]
+        public void DS4OutDeviceExtrasCopyBytesMatchesStructOffsets()
+        {
+            DS4_REPORT_EX report = default;
+            report.bThumbLX = 0x11;
+            report.bThumbLY = 0x22;
+            report.wButtons = 0x3456;
+            report.bSpecial = 0x78;
+            report.bTriggerL = 0x9A;
+            report.bTriggerR = 0xBC;
+            report.wTimestamp = 0xDEF0;
+            report.wGyroX = -1234;
+            report.bBatteryLvlSpecial = 0x09;
+            report.bTouchPacketsN = 1;
+            report.sCurrentTouch.bPacketCounter = 0x42;
+
+            byte[] buffer = new byte[63];
+            DS4OutDeviceExtras.CopyBytes(ref report, buffer);
+
+            Assert.AreEqual(0x11, buffer[0]);
+            Assert.AreEqual(0x22, buffer[1]);
+            Assert.AreEqual(0x3456, BinaryPrimitives.ReadUInt16LittleEndian(buffer.AsSpan(4, 2)));
+            Assert.AreEqual(0x78, buffer[6]);
+            Assert.AreEqual(0x9A, buffer[7]);
+            Assert.AreEqual(0xBC, buffer[8]);
+            Assert.AreEqual(0xDEF0, BinaryPrimitives.ReadUInt16LittleEndian(buffer.AsSpan(9, 2)));
+            Assert.AreEqual(-1234, BinaryPrimitives.ReadInt16LittleEndian(buffer.AsSpan(12, 2)));
+            Assert.AreEqual(0x09, buffer[29]);
+            Assert.AreEqual(1, buffer[32]);
+            Assert.AreEqual(0x42, buffer[33]);
+
+            Assert.ThrowsException<ArgumentException>(() => DS4OutDeviceExtras.CopyBytes(ref report, new byte[62]));
+        }
+
+        [TestMethod]
+        public void DebouncerSetDurationUpdatesZeroInitialDurationAndReusesState()
+        {
+            var debouncer = new Debouncer(TimeSpan.Zero);
+            debouncer.AddDebouncer(nameof(DS4State.Cross));
+            debouncer.SetDuration(TimeSpan.FromMilliseconds(20));
+
+            var baseTime = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            var input = new DS4State { Cross = true, ReportTimeStamp = baseTime };
+            DS4State first = debouncer.ProcessInput(input);
+            Assert.IsTrue(first.Cross);
+
+            input.Cross = false;
+            input.ReportTimeStamp = baseTime.AddMilliseconds(10);
+            DS4State duringDebounce = debouncer.ProcessInput(input);
+            Assert.IsTrue(duringDebounce.Cross);
+            Assert.AreSame(first, duringDebounce);
+
+            input.ReportTimeStamp = baseTime.AddMilliseconds(25);
+            DS4State afterDebounce = debouncer.ProcessInput(input);
+            Assert.IsFalse(afterDebounce.Cross);
+            Assert.AreSame(first, afterDebounce);
+        }
+
+        [TestMethod]
+        public void MouseParseTriggerListHandlesEmptyValidAndInvalid()
+        {
+            var empty = Mouse.ParseTriggerList(string.Empty);
+            Assert.IsTrue(empty.IsEmpty);
+            Assert.AreEqual(0, empty.Ids.Length);
+            Assert.IsFalse(empty.HasInvalidToken);
+
+            var singleNeg = Mouse.ParseTriggerList("-1");
+            Assert.IsFalse(singleNeg.IsEmpty);
+            CollectionAssert.AreEqual(new[] { -1 }, singleNeg.Ids);
+            Assert.IsFalse(singleNeg.HasInvalidToken);
+
+            var valid = Mouse.ParseTriggerList("1,2,3");
+            Assert.IsFalse(valid.IsEmpty);
+            CollectionAssert.AreEqual(new[] { 1, 2, 3 }, valid.Ids);
+            Assert.IsFalse(valid.HasInvalidToken);
+
+            var mixed = Mouse.ParseTriggerList("1,bad,3");
+            Assert.IsFalse(mixed.IsEmpty);
+            CollectionAssert.AreEqual(new[] { 1, 3 }, mixed.Ids);
+            Assert.IsTrue(mixed.HasInvalidToken);
+
+            var leadingComma = Mouse.ParseTriggerList(",1");
+            Assert.IsTrue(leadingComma.IsEmpty);
+        }
+
+        [TestMethod]
+        public unsafe void SixAxisCalibrationPrecomputesScaleAndReusesEventArgs()
+        {
+            var sixAxis = new DS4SixAxis();
+            sixAxis.StopContinuousCalibration();
+
+            byte[] calib = new byte[41];
+            BinaryPrimitives.WriteInt16LittleEndian(calib.AsSpan(7, 2), 8000);   // pitchPlus
+            BinaryPrimitives.WriteInt16LittleEndian(calib.AsSpan(9, 2), 8000);   // yawPlus
+            BinaryPrimitives.WriteInt16LittleEndian(calib.AsSpan(11, 2), 8000);  // rollPlus
+            BinaryPrimitives.WriteInt16LittleEndian(calib.AsSpan(13, 2), -8000); // pitchMinus
+            BinaryPrimitives.WriteInt16LittleEndian(calib.AsSpan(15, 2), -8000); // yawMinus
+            BinaryPrimitives.WriteInt16LittleEndian(calib.AsSpan(17, 2), -8000); // rollMinus
+            BinaryPrimitives.WriteInt16LittleEndian(calib.AsSpan(19, 2), 1000);  // gyroSpeedPlus
+            BinaryPrimitives.WriteInt16LittleEndian(calib.AsSpan(21, 2), 1000);  // gyroSpeedMinus
+            BinaryPrimitives.WriteInt16LittleEndian(calib.AsSpan(23, 2), 4096);  // accelXPlus
+            BinaryPrimitives.WriteInt16LittleEndian(calib.AsSpan(25, 2), -4096); // accelXMinus
+            BinaryPrimitives.WriteInt16LittleEndian(calib.AsSpan(27, 2), 4096);  // accelYPlus
+            BinaryPrimitives.WriteInt16LittleEndian(calib.AsSpan(29, 2), -4096); // accelYMinus
+            BinaryPrimitives.WriteInt16LittleEndian(calib.AsSpan(31, 2), 4096);  // accelZPlus
+            BinaryPrimitives.WriteInt16LittleEndian(calib.AsSpan(33, 2), -4096); // accelZMinus
+            sixAxis.setCalibrationData(ref calib, false);
+
+            var received = new List<SixAxisEventArgs>();
+            sixAxis.SixAccelMoved += (_, args) => received.Add(args);
+
+            byte[] gyro = new byte[6];
+            byte[] accel = new byte[6];
+            BinaryPrimitives.WriteInt16LittleEndian(gyro.AsSpan(0, 2), 100);  // pitch
+            BinaryPrimitives.WriteInt16LittleEndian(gyro.AsSpan(2, 2), 200);  // yaw
+            BinaryPrimitives.WriteInt16LittleEndian(gyro.AsSpan(4, 2), 300);  // roll
+            BinaryPrimitives.WriteInt16LittleEndian(accel.AsSpan(0, 2), 500); // accelX
+            BinaryPrimitives.WriteInt16LittleEndian(accel.AsSpan(2, 2), 0);
+            BinaryPrimitives.WriteInt16LittleEndian(accel.AsSpan(4, 2), 0);
+
+            var state = new DS4State { ReportTimeStamp = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc) };
+            fixed (byte* g = gyro, a = accel)
+            {
+                sixAxis.handleSixaxis(g, a, state, 0.004);
+                Assert.AreEqual(200, state.Motion.gyroPitchFull);
+                Assert.AreEqual(-400, state.Motion.gyroYawFull);
+                Assert.AreEqual(-600, state.Motion.gyroRollFull);
+                Assert.AreEqual(-1000, state.Motion.accelXFull);
+
+                state.ReportTimeStamp = state.ReportTimeStamp.AddMilliseconds(4);
+                sixAxis.handleSixaxis(g, a, state, 0.004);
+            }
+
+            Assert.AreEqual(2, received.Count);
+            Assert.AreSame(received[0], received[1]);
+        }
+
+        private sealed class FakeLease : IDisposable
+        {
+            public int DisposeCount;
+            public void Dispose() => DisposeCount++;
+        }
+
+        [TestMethod]
+        public void InputPowerRequestSkipsAcquireWhenLeaseAlreadyHeld()
+        {
+            int acquireCount = 0;
+            FakeLease lastLease = null;
+            using var req = new InputPowerRequest(() =>
+            {
+                acquireCount++;
+                lastLease = new FakeLease();
+                return lastLease;
+            });
+
+            req.Start();
+            var activeState = new DS4State { Cross = true };
+            req.ObserveInput(activeState, 1000);
+            req.ObserveInput(activeState, 1004);
+            req.ObserveInput(activeState, 1008);
+
+            Assert.AreEqual(1, acquireCount);
+            Assert.AreEqual(0, lastLease.DisposeCount);
+
+            req.Update(1008 + InputPowerRequest.IdleGraceMilliseconds);
+            Assert.AreEqual(1, lastLease.DisposeCount);
+        }
+
+        [TestMethod]
+        public void ProcessRealtimeOptimizerRunsAndDisposesCleanly()
+        {
+            _ = ProcessRealtimeOptimizer.DisablePowerThrottling();
+            IDisposable scope = ProcessRealtimeOptimizer.EnterGamesMmcssScope();
+            Assert.IsNotNull(scope);
+            scope.Dispose();
+            scope.Dispose();
         }
     }
 }

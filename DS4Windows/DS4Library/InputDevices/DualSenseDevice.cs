@@ -181,7 +181,8 @@ namespace DS4Windows.InputDevices
         private uint deltaTimeCurrent = 0;
         private bool outputDirty = false;
         private DS4HapticState previousHapticState = new DS4HapticState();
-        private byte[] outputBTCrc32Head = new byte[] { 0xA2 };
+        private static readonly uint OutputBtCrc32Seed = ~Crc32Algorithm.Compute(new byte[] { 0xA2 });
+        private static readonly uint FeatureBtCrc32Seed = ~Crc32Algorithm.Compute(new byte[] { 0xA3 });
         //private byte outputPendCount = 0;
         private new GyroMouseSensDualSense gyroMouseSensSettings;
         public override GyroMouseSens GyroMouseSensSettings { get => gyroMouseSensSettings; }
@@ -332,10 +333,10 @@ namespace DS4Windows.InputDevices
                                 (uint)(buffer[crc32Pos + 2] << 16) |
                                 (uint)(buffer[crc32Pos + 3] << 24);
 
-                uint calcCrc32 = ~Crc32Algorithm.Compute(new byte[] { 0xA3 });
+                uint calcCrc32 = FeatureBtCrc32Seed;
                 calcCrc32 = ~Crc32Algorithm.CalculateBasicHash(ref calcCrc32, ref buffer, 0, crc32Pos);
                 bool validCrc = recvCrc32 == calcCrc32;
-                if (!validCrc && tries >= 5)
+                if (!validCrc && tries == 4)
                 {
                     AppLogger.LogToGui("Feature report read failure", true);
                     continue;
@@ -417,10 +418,10 @@ namespace DS4Windows.InputDevices
                                 (uint)(calibration[DS4_FEATURE_REPORT_5_CRC32_POS + 2] << 16) |
                                 (uint)(calibration[DS4_FEATURE_REPORT_5_CRC32_POS + 3] << 24);
 
-                    uint calcCrc32 = ~Crc32Algorithm.Compute(new byte[] { 0xA3 });
+                    uint calcCrc32 = FeatureBtCrc32Seed;
                     calcCrc32 = ~Crc32Algorithm.CalculateBasicHash(ref calcCrc32, ref calibration, 0, DS4_FEATURE_REPORT_5_LEN - 4);
                     bool validCrc = recvCrc32 == calcCrc32;
-                    if (!validCrc && tries >= 5)
+                    if (!validCrc && tries == 4)
                     {
                         AppLogger.LogToGui("Gyro Calibration Failed", true);
                         continue;
@@ -493,8 +494,10 @@ namespace DS4Windows.InputDevices
             {
                 Debouncer = SetupDebouncer();
                 firstActive = DateTime.UtcNow;
-                NativeMethods.HidD_SetNumInputBuffers(hDevice.SafeReadHandle.DangerousGetHandle(), 3);
-                Queue<long> latencyQueue = new Queue<long>(21); // Set capacity at max + 1 to avoid any resizing
+                int numInputBuffers = conType == ConnectionType.BT ? 32 : 16;
+                NativeMethods.HidD_SetNumInputBuffers(hDevice.SafeReadHandle.DangerousGetHandle(), numInputBuffers);
+                long[] latencyWindow = new long[20];
+                int latencyIdx = 0;
                 int tempLatencyCount = 0;
                 long oldtime = 0;
                 string currerror = string.Empty;
@@ -539,6 +542,7 @@ namespace DS4Windows.InputDevices
                     pipelinedReader = PipelinedHidReader.CreateWin32(hDevice.SafeReadHandle, inputReport.Length);
                 }
 
+                using IDisposable mmcssScope = ProcessRealtimeOptimizer.EnterGamesMmcssScope();
                 try
                 {
                 while (!exitInputThread)
@@ -546,17 +550,19 @@ namespace DS4Windows.InputDevices
                     oldCharging = charging;
                     currerror = string.Empty;
 
-                    if (tempLatencyCount >= 20)
+                    if (tempLatencyCount >= latencyWindow.Length)
                     {
-                        latencySum -= latencyQueue.Dequeue();
-                        tempLatencyCount--;
+                        latencySum -= latencyWindow[latencyIdx];
+                    }
+                    else
+                    {
+                        tempLatencyCount++;
                     }
 
+                    latencyWindow[latencyIdx] = this.lastTimeElapsed;
                     latencySum += this.lastTimeElapsed;
-                    latencyQueue.Enqueue(this.lastTimeElapsed);
-                    tempLatencyCount++;
+                    latencyIdx = (latencyIdx + 1) % latencyWindow.Length;
 
-                    //Latency = latencyQueue.Average();
                     Latency = latencySum / (double)tempLatencyCount;
 
                     readWaitEv.Set();
@@ -713,12 +719,6 @@ namespace DS4Windows.InputDevices
                     lastTimeElapsedDouble = testelapsed * (1.0 / Stopwatch.Frequency) * 1000.0;
                     lastTimeElapsed = (long)lastTimeElapsedDouble;
                     oldtime = curtime;
-
-                    if (conType == ConnectionType.BT && inputReport[0] != 0x31)
-                    {
-                        // Received incorrect report, skip it
-                        continue;
-                    }
 
                     utcNow = DateTime.UtcNow; // timestamp with UTC in case system time zone changes
 
@@ -913,21 +913,11 @@ namespace DS4Windows.InputDevices
                     }
                     catch (Exception ex) { currerror = $"Touchpad: {ex.Message}"; }
 
-                    fixed (byte* pbInput = &inputReport[16+reportOffset], pbGyro = gyro, pbAccel = accel)
+                    if (synced)
                     {
-                        for (int i = 0; i < 6; i++)
+                        fixed (byte* pbInput = &inputReport[16 + reportOffset])
                         {
-                            pbGyro[i] = pbInput[i];
-                        }
-
-                        for (int i = 6; i < 12; i++)
-                        {
-                            pbAccel[i - 6] = pbInput[i];
-                        }
-
-                        if (synced)
-                        {
-                            sixAxis.handleSixaxis(pbGyro, pbAccel, cState, elapsedDeltaTime);
+                            sixAxis.handleSixaxis(pbInput, pbInput + 6, cState, elapsedDeltaTime);
                         }
                     }
 
@@ -999,20 +989,23 @@ namespace DS4Windows.InputDevices
                         Report?.Invoke(this, EventArgs.Empty);
                     }
 
-                    PrepareOutReport();
-                    if (outputDirty)
+                    if ((this.featureSet & VidPidFeatureSet.NoOutputData) == 0)
                     {
-                        if (outputWriter != null)
+                        PrepareOutReport();
+                        if (outputDirty)
                         {
-                            outputWriter.Enqueue(outputReport);
-                        }
-                        else
-                        {
-                            WriteReport();
-                        }
+                            if (outputWriter != null)
+                            {
+                                outputWriter.Enqueue(outputReport);
+                            }
+                            else
+                            {
+                                WriteReport();
+                            }
 
-                        currentHap.dirty = false;
-                        previousHapticState = currentHap;
+                            currentHap.dirty = false;
+                            previousHapticState = currentHap;
+                        }
                     }
 
                     outputDirty = false;
@@ -1082,7 +1075,7 @@ namespace DS4Windows.InputDevices
                 outputReport[1] = OUTPUT_REPORT_ID_DATA;
 
                 // Need to calculate and populate CRC32 data so controller will accept the report
-                uint calcCrc32 = ~Crc32Algorithm.Compute(outputBTCrc32Head);
+                uint calcCrc32 = OutputBtCrc32Seed;
                 calcCrc32 = ~Crc32Algorithm.CalculateBasicHash(ref calcCrc32, ref outputReport, 0, BT_OUTPUT_REPORT_LENGTH - 4);
                 outputReport[74] = (byte)calcCrc32;
                 outputReport[75] = (byte)(calcCrc32 >> 8);
@@ -1103,7 +1096,7 @@ namespace DS4Windows.InputDevices
             outputReport[3] = 0x15; // Toggle all LED lights. 0x01 | 0x04 | 0x10
 
             // Need to calculate and populate CRC32 data so controller will accept the report
-            uint calcCrc32 = ~Crc32Algorithm.Compute(outputBTCrc32Head);
+            uint calcCrc32 = OutputBtCrc32Seed;
             calcCrc32 = ~Crc32Algorithm.CalculateBasicHash(ref calcCrc32, ref outputReport, 0, BT_OUTPUT_REPORT_LENGTH - 4);
             outputReport[74] = (byte)calcCrc32;
             outputReport[75] = (byte)(calcCrc32 >> 8);
@@ -1387,7 +1380,7 @@ namespace DS4Windows.InputDevices
                 {
                     int crcOffset = 0;
                     int crcpos = BT_OUTPUT_REPORT_LENGTH - 4;
-                    calcCrc32 = ~Crc32Algorithm.Compute(outputBTCrc32Head);
+                    calcCrc32 = OutputBtCrc32Seed;
                     //calcCrc32 = ~Crc32Algorithm.CalculateBasicHash(ref calcCrc32, ref outputReport, 0, BT_OUTPUT_REPORT_LENGTH-4);
                     calcCrc32 = ~Crc32Algorithm.CalculateFasterBT78Hash(ref calcCrc32, ref outputReport, ref crcOffset, ref crcpos);
                 }
