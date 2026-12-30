@@ -27,6 +27,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -92,6 +93,9 @@ namespace DS4Windows
 
         private ControlServiceDeviceOptions deviceOptions;
         public ControlServiceDeviceOptions DeviceOptions { get => deviceOptions; }
+
+        private readonly InputPowerRequest inputPowerRequest = new();
+        private GCLatencyMode previousGcLatencyMode = GCLatencyMode.Interactive;
 
         private DS4WinWPF.ArgumentParser cmdParser;
 
@@ -618,6 +622,12 @@ namespace DS4Windows
 
         private void DS4Devices_RequestElevation(RequestElevationArgs args)
         {
+            if (!DS4Devices.allowElevationReEnable)
+            {
+                args.StatusCode = RequestElevationArgs.STATUS_INIT_FAILURE;
+                return;
+            }
+
             // Launches an elevated child process to re-enable device
             ProcessStartInfo startInfo =
                 new ProcessStartInfo(Global.exelocation);
@@ -1725,6 +1735,16 @@ namespace DS4Windows
 
             inServiceTask = false;
             runHotPlug = true;
+            try
+            {
+                previousGcLatencyMode = GCSettings.LatencyMode;
+                GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
+            }
+            catch
+            {
+                // Ignore if runtime disallows changing GC latency mode.
+            }
+            inputPowerRequest.Start();
             ServiceStarted?.Invoke(this, EventArgs.Empty);
             RunningChanged?.Invoke(this, EventArgs.Empty);
             using var process = Process.GetCurrentProcess();
@@ -1908,6 +1928,15 @@ namespace DS4Windows
             }
 
             runHotPlug = false;
+            inputPowerRequest.Stop();
+            try
+            {
+                GCSettings.LatencyMode = previousGcLatencyMode;
+            }
+            catch
+            {
+                // Ignore if runtime disallows restoring GC latency mode.
+            }
             ServiceStopped?.Invoke(this, EventArgs.Empty);
             RunningChanged?.Invoke(this, EventArgs.Empty);
             return true;
@@ -2642,6 +2671,7 @@ namespace DS4Windows
                 }
 
                 DS4State pState = device.getPreviousStateRef();
+                inputPowerRequest.ObserveInput(cState, Environment.TickCount64);
                 //device.getPreviousState(PreviousState[ind]);
                 //DS4State pState = PreviousState[ind];
 

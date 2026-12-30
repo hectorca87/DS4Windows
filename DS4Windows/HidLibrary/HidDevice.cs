@@ -31,6 +31,11 @@ namespace DS4Windows
         //private bool _monitorDeviceEvents;
         private string serial = null;
         private SafeFileHandle safeReadHandle;
+        private SafeFileHandle safeWriteHandle;
+        private readonly ManualResetEvent readWaitEvent = new(false);
+        private readonly ManualResetEvent writeWaitEvent = new(false);
+        private readonly object writeLock = new();
+        private bool disposed;
         private bool isOpen;
         private bool isExclusive;
         private const string BLANK_SERIAL = "00:00:00:00:00:00";
@@ -81,8 +86,29 @@ namespace DS4Windows
             if (IsOpen) return;
             try
             {
-                if (SafeReadHandle == null || SafeReadHandle.IsInvalid)
+                if (SafeReadHandle == null || SafeReadHandle.IsInvalid || SafeReadHandle.IsClosed)
                     SafeReadHandle = OpenHandle(_devicePath, exclusive, enumerate: false);
+
+                if (!exclusive && SafeReadHandle != null && !SafeReadHandle.IsInvalid &&
+                    (safeWriteHandle == null || safeWriteHandle.IsInvalid || safeWriteHandle.IsClosed))
+                {
+                    try
+                    {
+                        var dedicatedWrite = OpenWriteHandle(_devicePath);
+                        if (!dedicatedWrite.IsInvalid)
+                        {
+                            safeWriteHandle = dedicatedWrite;
+                        }
+                        else
+                        {
+                            dedicatedWrite.Dispose();
+                        }
+                    }
+                    catch
+                    {
+                        safeWriteHandle = null;
+                    }
+                }
             }
             catch (Exception exception)
             {
@@ -90,33 +116,75 @@ namespace DS4Windows
                 throw new Exception("Error opening HID device.", exception);
             }
 
-            IsOpen = !SafeReadHandle.IsInvalid;
+            IsOpen = SafeReadHandle != null && !SafeReadHandle.IsInvalid;
             IsExclusive = exclusive;
         }
 
-        public void CloseDevice()
+        public unsafe void CloseDevice()
         {
-            if (!IsOpen) return;
+            isOpen = false;
 
-            IsOpen = false;
+            SafeFileHandle wh = Interlocked.Exchange(ref safeWriteHandle, null);
+            if (wh != null)
+            {
+                if (!wh.IsClosed)
+                {
+                    try { PInvoke.CancelIoEx(new HANDLE(wh.DangerousGetHandle()), null); } catch { }
+                    wh.Dispose();
+                }
+            }
+
+            SafeFileHandle rh = Interlocked.Exchange(ref safeReadHandle, null);
+            if (rh != null)
+            {
+                if (!rh.IsClosed)
+                {
+                    try { PInvoke.CancelIoEx(new HANDLE(rh.DangerousGetHandle()), null); } catch { }
+                    rh.Dispose();
+                }
+            }
         }
 
         public void Dispose()
         {
+            if (disposed) return;
+            disposed = true;
             CancelIO();
             CloseDevice();
+            readWaitEvent.Dispose();
+            writeWaitEvent.Dispose();
         }
 
-        public void CancelIO()
+        public unsafe void CancelIO()
         {
-            if (IsOpen)
-                NativeMethods.CancelIoEx(SafeReadHandle.DangerousGetHandle(), IntPtr.Zero);
+            SafeFileHandle rh = safeReadHandle;
+            if (rh != null && !rh.IsInvalid && !rh.IsClosed)
+            {
+                NativeMethods.CancelIoEx(rh.DangerousGetHandle(), IntPtr.Zero);
+            }
+
+            SafeFileHandle wh = safeWriteHandle;
+            if (wh != null && !wh.IsInvalid && !wh.IsClosed)
+            {
+                NativeMethods.CancelIoEx(wh.DangerousGetHandle(), IntPtr.Zero);
+            }
+        }
+
+        public ReadStatus ReadCurrentInputReport(byte[] data)
+        {
+            SafeFileHandle rh = SafeReadHandle;
+            if (rh == null || rh.IsInvalid || rh.IsClosed || data == null || data.Length == 0)
+                return ReadStatus.ReadError;
+
+            return NativeMethods.HidD_GetInputReport(rh, data, data.Length)
+                ? ReadStatus.Success
+                : ReadStatus.ReadError;
         }
 
         [Obsolete("Unused.")]
         public bool ReadInputReport(byte[] data)
         {
-            if (SafeReadHandle == null)
+            if (SafeReadHandle == null || SafeReadHandle.IsInvalid || SafeReadHandle.IsClosed)
                 SafeReadHandle = OpenHandle(_devicePath, true, enumerate: false);
             return NativeMethods.HidD_GetInputReport(SafeReadHandle, data, data.Length);
         }
@@ -165,45 +233,87 @@ namespace DS4Windows
 
         public unsafe ReadStatus ReadFile(Span<byte> inputBuffer, uint timeout = uint.MaxValue)
         {
-            SafeReadHandle ??= OpenHandle(_devicePath, true, false);
+            if (SafeReadHandle == null || SafeReadHandle.IsInvalid || SafeReadHandle.IsClosed)
+                SafeReadHandle = OpenHandle(_devicePath, true, false);
 
-            using AutoResetEvent wait = new(false);
-
-            var ov = new NativeOverlapped { EventHandle = wait.SafeWaitHandle.DangerousGetHandle() };
+            readWaitEvent.Reset();
+            var ov = new NativeOverlapped { EventHandle = readWaitEvent.SafeWaitHandle.DangerousGetHandle() };
 
             if (PInvoke.ReadFile(SafeReadHandle, inputBuffer, null, &ov))
                 return ReadStatus.Success;
 
-            if (Marshal.GetLastWin32Error() != (uint)WIN32_ERROR.ERROR_IO_PENDING) return ReadStatus.ReadError;
-
-            if (!PInvoke.GetOverlappedResultEx(SafeReadHandle, ov, out _, timeout, true))
+            if (Marshal.GetLastWin32Error() != (int)WIN32_ERROR.ERROR_IO_PENDING)
                 return ReadStatus.ReadError;
 
-            return ReadStatus.Success;
+            if (PInvoke.GetOverlappedResultEx(SafeReadHandle, ov, out _, timeout, false))
+                return ReadStatus.Success;
+
+            int waitErr = Marshal.GetLastWin32Error();
+            // Always cancel and drain before returning so the stack NativeOverlapped is never freed while pending.
+            PInvoke.CancelIoEx(new HANDLE(SafeReadHandle.DangerousGetHandle()), &ov);
+            PInvoke.GetOverlappedResult(SafeReadHandle, ov, out _, true);
+            return waitErr == NativeMethods.WAIT_TIMEOUT ? ReadStatus.WaitTimedOut : ReadStatus.ReadError;
         }
 
         public bool WriteOutputReportViaControl(byte[] outputBuffer)
         {
-            SafeReadHandle ??= OpenHandle(_devicePath, true, enumerate: false);
+            if (SafeReadHandle == null || SafeReadHandle.IsInvalid || SafeReadHandle.IsClosed)
+                SafeReadHandle = OpenHandle(_devicePath, true, enumerate: false);
 
             return NativeMethods.HidD_SetOutputReport(SafeReadHandle, outputBuffer, outputBuffer.Length);
         }
 
         public unsafe bool WriteOutputReportViaInterrupt(byte[] outputBuffer, int timeout)
         {
-                SafeReadHandle ??= OpenHandle(_devicePath, true, false);
-                using AutoResetEvent wait = new(false);
-                var ov = new NativeOverlapped { EventHandle = wait.SafeWaitHandle.DangerousGetHandle() };
-
-                if (PInvoke.WriteFile(SafeReadHandle, outputBuffer, null, &ov))
-                    return true;
-
-                if (Marshal.GetLastWin32Error() != (uint)WIN32_ERROR.ERROR_IO_PENDING) return false;
-
-                if (!PInvoke.GetOverlappedResult(SafeReadHandle, ov, out _, true))
+            lock (writeLock)
+            {
+                if (disposed || outputBuffer == null || outputBuffer.Length == 0)
                     return false;
 
-                return true;
+                SafeFileHandle writeHandle = (safeWriteHandle != null && !safeWriteHandle.IsInvalid && !safeWriteHandle.IsClosed)
+                    ? safeWriteHandle
+                    : SafeReadHandle;
+
+                if (writeHandle == null || writeHandle.IsInvalid || writeHandle.IsClosed)
+                {
+                    SafeReadHandle = OpenHandle(_devicePath, true, false);
+                    writeHandle = SafeReadHandle;
+                }
+
+                if (writeHandle == null || writeHandle.IsInvalid || writeHandle.IsClosed)
+                    return false;
+
+                writeWaitEvent.Reset();
+                var ov = new NativeOverlapped { EventHandle = writeWaitEvent.SafeWaitHandle.DangerousGetHandle() };
+
+                if (PInvoke.WriteFile(writeHandle, outputBuffer, null, &ov))
+                    return true;
+
+                if (Marshal.GetLastWin32Error() != (int)WIN32_ERROR.ERROR_IO_PENDING)
+                    return false;
+
+                uint waitMs = timeout <= 0 ? uint.MaxValue : (uint)timeout;
+                if (PInvoke.GetOverlappedResultEx(writeHandle, ov, out _, waitMs, false))
+                    return true;
+
+                // Cancel and drain before leaving scope so stack NativeOverlapped is never active after return.
+                PInvoke.CancelIoEx(new HANDLE(writeHandle.DangerousGetHandle()), &ov);
+                PInvoke.GetOverlappedResult(writeHandle, ov, out _, true);
+                return false;
+            }
+        }
+
+        private SafeFileHandle OpenWriteHandle(string devicePathName)
+        {
+            return PInvoke.CreateFile(
+                devicePathName,
+                (uint)FILE_ACCESS_RIGHTS.FILE_GENERIC_WRITE,
+                FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE,
+                null,
+                FILE_CREATION_DISPOSITION.OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_OVERLAPPED,
+                null
+            );
         }
 
         private SafeFileHandle OpenHandle(string devicePathName, bool isExclusive, bool enumerate)

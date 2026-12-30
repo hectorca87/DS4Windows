@@ -170,6 +170,12 @@ namespace DS4Windows.InputDevices
         private const int OUTPUT_MIN_COUNT_BT = 20;
         private const byte LED_PLAYER_BAR_TOGGLE = 0x10;
         private const int FEATURE_FIRMWARE_INFO_ID = 0x20;
+        private const int BT_WRITE_TIMEOUT_MS = 50;
+        private const int USB_WRITE_TIMEOUT_MS = 100;
+        private const int BT_INIT_WRITE_TIMEOUT_MS = 150;
+        private PipelinedHidReader pipelinedReader;
+        private BluetoothStallRecovery stallRecovery;
+        private CoalescingOutputWriter outputWriter;
         private bool timeStampInit = false;
         private uint timeStampPrevious = 0;
         private uint deltaTimeCurrent = 0;
@@ -440,28 +446,14 @@ namespace DS4Windows.InputDevices
 
             if (ds4Input == null)
             {
-                if (conType == ConnectionType.BT)
-                {
-                    //ds4Output = new Thread(performDs4Output);
-                    //ds4Output.Priority = ThreadPriority.Normal;
-                    //ds4Output.Name = "DS4 Output thread: " + Mac;
-                    //ds4Output.IsBackground = true;
-                    //ds4Output.Start();
-
-                    timeoutCheckThread = new Thread(TimeoutTestThread);
-                    timeoutCheckThread.Priority = ThreadPriority.BelowNormal;
-                    timeoutCheckThread.Name = "DualSense Timeout thread: " + Mac;
-                    timeoutCheckThread.IsBackground = true;
-                    timeoutCheckThread.Start();
-                }
-                //else
-                //{
-                //    ds4Output = new Thread(OutReportCopy);
-                //    ds4Output.Priority = ThreadPriority.Normal;
-                //    ds4Output.Name = "DS4 Arr Copy thread: " + Mac;
-                //    ds4Output.IsBackground = true;
-                //    ds4Output.Start();
-                //}
+                int writerTimeoutMs = conType == ConnectionType.BT ? BT_WRITE_TIMEOUT_MS : USB_WRITE_TIMEOUT_MS;
+                int writerLength = outputReport?.Length > 0 ? outputReport.Length : BT_OUTPUT_REPORT_LENGTH;
+                outputWriter?.Dispose();
+                outputWriter = new CoalescingOutputWriter(
+                    writerLength,
+                    writerTimeoutMs,
+                    (buf, timeoutMs) => hDevice.WriteOutputReportViaInterrupt(buf, timeoutMs),
+                    $"DualSense Output Writer: {Mac}");
 
                 ds4Input = new Thread(ReadInput);
                 ds4Input.Priority = ThreadPriority.AboveNormal;
@@ -534,6 +526,21 @@ namespace DS4Windows.InputDevices
                 sixAxis.ResetContinuousCalibration();
                 standbySw.Start();
 
+                Stopwatch lastValidPacketSw = Stopwatch.StartNew();
+                long maxReadGapMs = 0;
+
+                if (conType == ConnectionType.BT)
+                {
+                    stallRecovery = new BluetoothStallRecovery(
+                        hDevice.Attributes.VendorId,
+                        hDevice.Attributes.ProductId,
+                        conType,
+                        hDevice.ReadCurrentInputReport);
+                    pipelinedReader = PipelinedHidReader.CreateWin32(hDevice.SafeReadHandle, inputReport.Length);
+                }
+
+                try
+                {
                 while (!exitInputThread)
                 {
                     oldCharging = charging;
@@ -557,15 +564,28 @@ namespace DS4Windows.InputDevices
                     if (conType == ConnectionType.BT)
                     {
                         timeoutEvent = false;
-                        HidDevice.ReadStatus res = hDevice.ReadFile(inputReport);
+                        HidDevice.ReadStatus res = pipelinedReader.ReadNext(
+                            out byte[] packet,
+                            out int winError,
+                            stallRecovery.StreamingWaitMs);
+
                         if (res == HidDevice.ReadStatus.Success)
                         {
-                            uint recvCrc32 = inputReport[BT_INPUT_REPORT_CRC32_POS] |
-                                (uint)(inputReport[CRC32_POS_1] << 8) |
-                                (uint)(inputReport[CRC32_POS_2] << 16) |
-                                (uint)(inputReport[CRC32_POS_3] << 24);
+                            long gapMs = lastValidPacketSw.ElapsedMilliseconds;
+                            if (gapMs > maxReadGapMs) maxReadGapMs = gapMs;
 
-                            uint calcCrc32 = ~Crc32Algorithm.CalculateFasterBT78Hash(ref HamSeed, ref inputReport, ref crcoffset, ref crcpos);
+                            if (packet[0] != 0x31)
+                            {
+                                readWaitEv.Reset();
+                                continue;
+                            }
+
+                            uint recvCrc32 = packet[BT_INPUT_REPORT_CRC32_POS] |
+                                (uint)(packet[CRC32_POS_1] << 8) |
+                                (uint)(packet[CRC32_POS_2] << 16) |
+                                (uint)(packet[CRC32_POS_3] << 24);
+
+                            uint calcCrc32 = ~Crc32Algorithm.CalculateFasterBT78Hash(ref HamSeed, ref packet, ref crcoffset, ref crcpos);
                             if (recvCrc32 != calcCrc32)
                             {
                                 cState.PacketCounter = pState.PacketCounter + 1; //still increase so we know there were lost packets
@@ -575,7 +595,6 @@ namespace DS4Windows.InputDevices
 
                                     AppLogger.LogToGui(DS4WinWPF.Translations.Strings.CRC32Fail, true);
                                     readWaitEv.Reset();
-                                    //sendOutputReport(true, true); // Kick Windows into noticing the disconnection.
                                     StopOutputUpdate();
                                     isDisconnecting = true;
                                     RunRemoval();
@@ -591,29 +610,58 @@ namespace DS4Windows.InputDevices
                                 readWaitEv.Reset();
                                 continue;
                             }
+
+                            if (!stallRecovery.AcceptStreamingReport(packet))
+                            {
+                                readWaitEv.Reset();
+                                continue;
+                            }
+
+                            this.inputReportErrorCount = 0;
+                            Buffer.BlockCopy(packet, 0, inputReport, 0, inputReport.Length);
+                            lastValidPacketSw.Restart();
+                        }
+                        else if (res == HidDevice.ReadStatus.WaitTimedOut)
+                        {
+                            if (stallRecovery.TryRecover(out byte[] recovered))
+                            {
+                                long gapMs = lastValidPacketSw.ElapsedMilliseconds;
+                                if (gapMs > maxReadGapMs) maxReadGapMs = gapMs;
+
+                                this.inputReportErrorCount = 0;
+                                Buffer.BlockCopy(recovered, 0, inputReport, 0, inputReport.Length);
+                                lastValidPacketSw.Restart();
+                            }
+                            else if (lastValidPacketSw.ElapsedMilliseconds >= READ_STREAM_TIMEOUT)
+                            {
+                                AppLogger.LogToGui(
+                                    $"{Mac} disconnected due to timeout (recoveredStalls={stallRecovery.RecoveredCount}, outCoalesced={outputWriter?.CoalescedCount ?? 0}, outTimeouts={outputWriter?.FailedOrTimedOutCount ?? 0}, maxGapMs={maxReadGapMs})",
+                                    true);
+
+                                exitInputThread = true;
+                                readWaitEv.Reset();
+                                StopOutputUpdate();
+                                isDisconnecting = true;
+                                RunRemoval();
+
+                                timeoutExecuted = true;
+                                continue;
+                            }
                             else
                             {
-                                this.inputReportErrorCount = 0;
+                                readWaitEv.Reset();
+                                continue;
                             }
                         }
                         else
                         {
-                            if (res == HidDevice.ReadStatus.WaitTimedOut)
-                            {
-                                AppLogger.LogToGui(Mac.ToString() + " disconnected due to timeout", true);
-                            }
-                            else
-                            {
-                                int winError = Marshal.GetLastWin32Error();
-                                Console.WriteLine($"{Mac} {DateTime.UtcNow.ToString("o")} > disconnect due to read failure: {winError.ToString("x8")}");
-                                //Log.LogToGui(Mac.ToString() + " disconnected due to read failure: " + winError, true);
-                                AppLogger.LogToGui(Mac.ToString() + " disconnected due to read failure: " + winError, true);
-                            }
+                            Console.WriteLine($"{Mac} {DateTime.UtcNow.ToString("o")} > disconnect due to read failure: {winError.ToString("x8")}");
+                            AppLogger.LogToGui(
+                                $"{Mac} disconnected due to read failure: {winError} (recoveredStalls={stallRecovery.RecoveredCount}, outCoalesced={outputWriter?.CoalescedCount ?? 0}, outTimeouts={outputWriter?.FailedOrTimedOutCount ?? 0}, maxGapMs={maxReadGapMs})",
+                                true);
 
                             exitInputThread = true;
                             readWaitEv.Reset();
-                            //SendEmptyOutputReport();
-                            //sendOutputReport(true, true); // Kick Windows into noticing the disconnection.
                             StopOutputUpdate();
                             isDisconnecting = true;
                             RunRemoval();
@@ -735,24 +783,27 @@ namespace DS4Windows.InputDevices
                         }
 
                         tempByte = inputReport[53 + reportOffset];
-                        tempFull = (tempByte & 0x20) != 0; // Check for Full status
+                        int batteryStatus = (tempByte >> 4) & 0x0F;
+                        tempFull = batteryStatus == 0x02; // Charge complete status
                         maxBatteryValue = BATTERY_MAX;
-                        if (tempFull)
+                        bool validBatteryReading = batteryStatus == 0x00 || batteryStatus == 0x01 || tempFull;
+                        if (validBatteryReading)
                         {
-                            // Full Charge flag found
-                            tempBattery = 100;
-                        }
-                        else
-                        {
-                            // Partial charge
-                            tempBattery = (tempByte & 0x0F) * 100 / maxBatteryValue;
-                            tempBattery = Math.Min(tempBattery, 100);
-                        }
+                            if (tempFull)
+                            {
+                                tempBattery = 100;
+                            }
+                            else
+                            {
+                                tempBattery = (tempByte & 0x0F) * 100 / maxBatteryValue;
+                                tempBattery = Math.Min(tempBattery, 100);
+                            }
 
-                        if (tempBattery != battery)
-                        {
-                            battery = tempBattery;
-                            BatteryChanged?.Invoke(this, EventArgs.Empty);
+                            if (tempBattery != battery)
+                            {
+                                battery = tempBattery;
+                                BatteryChanged?.Invoke(this, EventArgs.Empty);
+                            }
                         }
 
                         cState.Battery = (byte)battery;
@@ -943,7 +994,15 @@ namespace DS4Windows.InputDevices
                     PrepareOutReport();
                     if (outputDirty)
                     {
-                        WriteReport();
+                        if (outputWriter != null)
+                        {
+                            outputWriter.Enqueue(outputReport);
+                        }
+                        else
+                        {
+                            WriteReport();
+                        }
+
                         currentHap.dirty = false;
                         previousHapticState = currentHap;
                     }
@@ -974,6 +1033,13 @@ namespace DS4Windows.InputDevices
                         }
                     }
                 }
+                }
+                finally
+                {
+                    pipelinedReader?.Dispose();
+                    pipelinedReader = null;
+                    stallRecovery = null;
+                }
             }
 
             timeoutExecuted = true;
@@ -981,6 +1047,8 @@ namespace DS4Windows.InputDevices
 
         protected override void StopOutputUpdate()
         {
+            outputWriter?.Dispose();
+            outputWriter = null;
             SendEmptyOutputReport();
         }
 
@@ -1353,20 +1421,8 @@ namespace DS4Windows.InputDevices
 
         private bool WriteReport()
         {
-            bool result;
-            if (conType == ConnectionType.BT)
-            {
-                // DualSense seems to only accept output data via the Interrupt endpoint
-                result = hDevice.WriteOutputReportViaInterrupt(outputReport, READ_STREAM_TIMEOUT);
-                //result = hDevice.WriteOutputReportViaControl(outputReport);
-            }
-            else
-            {
-                result = hDevice.WriteOutputReportViaInterrupt(outputReport, READ_STREAM_TIMEOUT);
-            }
-
-            //Console.WriteLine("STAUTS: {0}", result);
-            return result;
+            int timeoutMs = conType == ConnectionType.BT ? BT_INIT_WRITE_TIMEOUT_MS : USB_WRITE_TIMEOUT_MS;
+            return hDevice.WriteOutputReportViaInterrupt(outputReport, timeoutMs);
         }
 
         private void Detach()

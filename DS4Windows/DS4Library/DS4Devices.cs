@@ -127,6 +127,12 @@ namespace DS4Windows
         public static PrepareInitDelegate PostDS4Init = null;
         public static CheckPendingDevice PreparePendingDevice = null;
         public static bool isExclusiveMode = false;
+        /// <summary>
+        /// When false (default), DS4Windows never triggers UAC elevation to disable/re-enable
+        /// HID PnP devices when exclusive open fails; it falls back cleanly to Shared Mode.
+        /// Use HidHide to hide physical controllers safely without elevation popups.
+        /// </summary>
+        public static bool allowElevationReEnable = false;
         internal const int SONY_VID = 0x054C;
         internal const int RAZER_VID = 0x1532;
         internal const int NACON_VID = 0x146B;
@@ -282,7 +288,7 @@ namespace DS4Windows
                     if (!hDevice.IsOpen)
                     {
                         hDevice.OpenDevice(isExclusiveMode);
-                        if (!hDevice.IsOpen && isExclusiveMode)
+                        if (!hDevice.IsOpen && isExclusiveMode && allowElevationReEnable)
                         {
                             try
                             {
@@ -310,10 +316,18 @@ namespace DS4Windows
                             }
                             catch (Exception) { }
                         }
-                        
-                        // TODO in exclusive mode, try to hold both open when both are connected
+
+                        // Fall back cleanly to shared mode instead of prompting UAC or resetting the BT HID node.
                         if (isExclusiveMode && !hDevice.IsOpen)
+                        {
                             hDevice.OpenDevice(false);
+                            if (hDevice.IsOpen)
+                            {
+                                AppLogger.LogToGui(
+                                    "Could not open controller in Exclusive Mode; using Shared Mode without UAC elevation. Install HidHide to hide the physical controller safely.",
+                                    false);
+                            }
+                        }
                     }
 
                     if (hDevice.IsOpen)

@@ -207,35 +207,9 @@ namespace DS4WinWPF.DS4Forms
             // Log exceptions that might occur
             Util.LogAssistBackgroundTask(tempTask);
 #if !BETA_VERSION
-            tempTask = Task.Delay(100).ContinueWith(_ =>
-            {
-                int checkwhen = Global.CheckWhen;
-                if (checkwhen > 0 && DateTime.Now >= Global.LastChecked + TimeSpan.FromHours(checkwhen))
-                {
-                    try
-                    {
-                        if (Changelog.CheckNewerVersionExists(out var version, false))
-                        {
-                            DisplayUpdaterWindow(version.ToString());
-                        }
-                    }
-                    catch
-                    {
-                        Dispatcher.Invoke(() => MessageBox.Show(Strings.FailedToRetrieveLatestVersion, "DS4Windows Updater"));
-                        // bubble the exception up to allow to see what's wrong in the log
-                        throw;
-                    }
-
-                    Global.LastChecked = DateTime.Now;
-                }
-
-                // Check if main window closing was requested from app update.
-                // Quit task early
-                //if (contextclose)
-                //{
-                //    return;
-                //}
-            });
+            // Automatic startup update checks against archived upstream schmaldeo/DS4Windows are disabled
+            // to prevent modal failure dialogs on launch. Manual update checks remain available from Settings.
+            _ = Task.CompletedTask;
 #endif
             Util.LogAssistBackgroundTask(tempTask);
         }
